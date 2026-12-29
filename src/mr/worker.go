@@ -99,29 +99,45 @@ func handle_map_task(task *MapTask, mapf func(string, string) []KeyValue, nreduc
 	if err != nil {
 		return err
 	}
-	task.OutFiles = make(map[int]Path)
 	files := make(map[int]*os.File)
 	encoders := make(map[int]*json.Encoder)
+
+	// Cleans up on any early return. After a successful
+	// close and rename, both calls fail harmlessly.
+	defer func() {
+		for _, f := range files {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
+
 	for _, kva := range mapf(filename, string(content)) {
 		r := ihash(kva.Key) % nreduce
 		if files[r] == nil {
-			path := Path(fmt.Sprintf("mr-%d-%d", task.Number, r))
-			f, err := os.Create(string(path))
+			// path := Path(fmt.Sprintf("mr-%d-%d", task.Number, r))
+			f, err := os.CreateTemp(".", "tmp-map-*")
 			if err != nil {
 				return err
 			}
 			files[r] = f
 			encoders[r] = json.NewEncoder(f)
-			task.OutFiles[r] = path
+			// task.OutFiles[r] = path
 		}
 		if err := encoders[r].Encode(kva); err != nil {
 			return err
 		}
 	}
-	for _, f := range files {
+
+	task.OutFiles = make(map[int]Path)
+	for r, f := range files {
 		if err := f.Close(); err != nil {
 			return err
 		}
+		path := fmt.Sprintf("mr-%d-%d", task.Number, r)
+		if err := os.Rename(f.Name(), path); err != nil {
+			return err
+		}
+		task.OutFiles[r] = Path(path)
 	}
 	return nil
 }

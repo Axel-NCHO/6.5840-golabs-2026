@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"time"
 )
 
 type WokerState interface {
@@ -35,6 +36,8 @@ type Coordinator struct {
 	state_lock           sync.RWMutex
 	nReduce              int
 }
+
+const taskTimeout = 10 * time.Second
 
 // Your code here -- RPC handlers for the worker to call.
 
@@ -83,6 +86,9 @@ func (c *Coordinator) handle_result(result *TaskResult) error {
 // Handle the result of a map task
 func (c *Coordinator) handle_map_result(task *MapTask) error {
 	map_idx := slices.IndexFunc(c.map_tasks_running, func(map_t MapTask) bool { return map_t.Number == task.Number })
+	if map_idx < 0 {
+		return nil // stale or duplicate result
+	}
 	c.map_tasks_running = slices.Delete(c.map_tasks_running, map_idx, map_idx+1)
 	for red_n, path := range task.OutFiles {
 		red_idx := slices.IndexFunc(c.reduce_tasks, func(red_t ReduceTask) bool { return red_t.Number == red_n })
@@ -99,6 +105,9 @@ func (c *Coordinator) handle_map_result(task *MapTask) error {
 // Handle the result of a reduce task
 func (c *Coordinator) handle_reduce_result(task *ReduceTask) error {
 	red_idx := slices.IndexFunc(c.reduce_tasks_running, func(red_t ReduceTask) bool { return red_t.Number == task.Number })
+	if red_idx < 0 {
+		return nil
+	}
 	c.reduce_tasks_running = slices.Delete(c.reduce_tasks_running, red_idx, red_idx+1)
 	return nil
 }
@@ -128,6 +137,7 @@ func (c *Coordinator) assign_map_task() (*DoTask, error) {
 	do_t := &DoTask{T: map_t, NReduce: c.nReduce}
 	c.map_tasks = slices.Delete(c.map_tasks, 0, 1)
 	c.map_tasks_running = append(c.map_tasks_running, map_t)
+	c.requeue_map_after_timeout(map_t.Number)
 	return do_t, nil
 }
 
@@ -137,7 +147,36 @@ func (c *Coordinator) assign_reduce_task() (*DoTask, error) {
 	do_t := &DoTask{T: red_t, NReduce: c.nReduce}
 	c.reduce_tasks = slices.Delete(c.reduce_tasks, 0, 1)
 	c.reduce_tasks_running = append(c.reduce_tasks_running, red_t)
+	c.requeue_reduce_after_timeout(red_t.Number)
 	return do_t, nil
+}
+
+func (c *Coordinator) requeue_map_after_timeout(number int) {
+	time.AfterFunc(taskTimeout, func() {
+		c.state_lock.Lock()
+		defer c.state_lock.Unlock()
+
+		idx := slices.IndexFunc(c.map_tasks_running, func(t MapTask) bool { return t.Number == number })
+		if idx < 0 {
+			return // already completed
+		}
+		c.map_tasks = append(c.map_tasks, c.map_tasks_running[idx])
+		c.map_tasks_running = slices.Delete(c.map_tasks_running, idx, idx+1)
+	})
+}
+
+func (c *Coordinator) requeue_reduce_after_timeout(number int) {
+	time.AfterFunc(taskTimeout, func() {
+		c.state_lock.Lock()
+		defer c.state_lock.Unlock()
+
+		idx := slices.IndexFunc(c.reduce_tasks_running, func(t ReduceTask) bool { return t.Number == number })
+		if idx < 0 {
+			return // already completed
+		}
+		c.reduce_tasks = append(c.reduce_tasks, c.reduce_tasks_running[idx])
+		c.reduce_tasks_running = slices.Delete(c.reduce_tasks_running, idx, idx+1)
+	})
 }
 
 // start a thread that listens for RPCs from worker.go
